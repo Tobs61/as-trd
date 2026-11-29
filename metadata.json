@@ -1,0 +1,5 @@
+{
+  "name": "BTC/USDT Paper-Trading Bot",
+  "description": "Modular Python paper-trading bot for BTC/USDT with live ccxt data, EMA/RSI trend-following strategy, trailing stop-loss, and local status dashboard.",
+  "requestFramePermissions": []
+}

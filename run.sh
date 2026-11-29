@@ -27,6 +27,7 @@ if [ "${1:-}" = "--install" ] || ! python -c "import ccxt, pandas, pandas_ta" >/
   python -m pip install -r requirements.txt
 fi
 
-# 5. Start the paper-trading bot
+# 5. Start the paper-trading bot (unbuffered so live terminal card refreshes cleanly)
 echo "Starting BTC/USDT paper-trading bot (press Ctrl+C to stop)..."
-exec python main.py
+export PYTHONUNBUFFERED=1
+exec python -u main.py

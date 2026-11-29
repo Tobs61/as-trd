@@ -140,11 +140,15 @@ class PaperBroker:
         # Risk-based sizing: Risk 2% of equity over a 2% trailing stop distance.
         risk_amount = equity * config.RISK_PER_TRADE
         stop_distance = exec_price * config.TRAILING_STOP_PCT
-        desired_qty = risk_amount / stop_distance
+        risk_qty = risk_amount / stop_distance
+
+        # Cap single-trade allocation to MAX_POSITION_PCT (25% of total equity).
+        max_position_notional = equity * config.MAX_POSITION_PCT
+        capped_qty = max_position_notional / exec_price
 
         # Cap quantity so notional + fee never exceed available paper cash.
         max_affordable_qty = (self.cash * 0.9999) / (exec_price * (1.0 + config.FEE_RATE))
-        qty = min(desired_qty, max_affordable_qty)
+        qty = min(risk_qty, capped_qty, max_affordable_qty)
 
         if qty <= 0:
             logger.warning("BUY skipped: insufficient cash (%.2f).", self.cash)

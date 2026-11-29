@@ -27,4 +27,4 @@ python -m pip install -r requirements.txt
 
 :start
 echo Starting BTC/USDT paper-trading bot (press Ctrl+C to stop)...
-python main.py
+python -u main.py

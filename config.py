@@ -13,13 +13,14 @@ TIMEFRAME = "15m"               # Candle interval
 CANDLE_LIMIT = 200              # Number of historical candles to fetch per poll
 
 # Paper Portfolio & Execution Simulation
-STARTING_BALANCE = 10_000.0     # Starting paper cash ($10,000 AUD)
-ACCOUNT_CURRENCY = "AUD"
+STARTING_BALANCE = 10_000.0     # Starting paper cash (10,000.00 USDT)
+ACCOUNT_CURRENCY = "USDT"
 FEE_RATE = 0.001                # 0.1% simulated taker/maker fee per trade
 SLIPPAGE_RATE = 0.0005          # 0.05% simulated slippage per fill
 
 # Risk Management
 RISK_PER_TRADE = 0.02           # Risk 2% of total equity per trade
+MAX_POSITION_PCT = 0.25         # Cap any single position at 25% of total equity
 TRAILING_STOP_PCT = 0.02        # 2% trailing stop-loss distance
 DAILY_MAX_DRAWDOWN = 0.05       # 5% daily max drawdown kill-switch
 
