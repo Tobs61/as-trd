@@ -113,18 +113,29 @@ class PaperBroker:
             self.save_state()
         return self.kill_switch_triggered
 
-    def update_trailing_peak(self, highest_price: float) -> None:
-        """Persist updated trailing high & stop price while holding a position."""
+    def update_trailing_stop(self, highest_price: float, trailing_stop_price: Optional[float]) -> None:
+        """Persist updated trailing peak & ratcheted ATR stop while holding a position."""
         if self.position is None:
             return
+        changed = False
         if highest_price > self.position.highest_price:
             self.position.highest_price = highest_price
-            self.position.trailing_stop_price = highest_price * (1.0 - config.TRAILING_STOP_PCT)
+            changed = True
+        if trailing_stop_price is not None and trailing_stop_price > self.position.trailing_stop_price:
+            self.position.trailing_stop_price = trailing_stop_price
+            changed = True
+        if changed:
             self.save_state()
 
-    def buy(self, market_price: float, candle_ts: str) -> Optional[Dict[str, Any]]:
+    def buy(
+        self,
+        market_price: float,
+        candle_ts: str,
+        atr_value: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
         """
-        Execute a simulated market BUY with slippage, fee, and 2% risk-based sizing.
+        Execute a simulated market BUY with slippage, fee, dynamic ATR risk sizing,
+        and a 25% max equity position cap.
         """
         if self.position is not None:
             logger.warning("BUY ignored: already holding an open position.")
@@ -137,9 +148,16 @@ class PaperBroker:
         exec_price = market_price * (1.0 + config.SLIPPAGE_RATE)
         equity = self.get_equity(market_price)
 
-        # Risk-based sizing: Risk 2% of equity over a 2% trailing stop distance.
+        # Dynamic volatility stop distance (4.0 * ATR_14), floored at 0.5% to avoid div-by-zero
+        if atr_value is not None and atr_value > 0:
+            stop_distance = max(config.ATR_MULTIPLIER * atr_value, exec_price * 0.005)
+            initial_stop = max(0.0, market_price - (config.ATR_MULTIPLIER * atr_value))
+        else:
+            stop_distance = exec_price * 0.02
+            initial_stop = market_price * 0.98
+
+        # Risk-based sizing: Risk 2% of equity over the dynamic ATR stop distance.
         risk_amount = equity * config.RISK_PER_TRADE
-        stop_distance = exec_price * config.TRAILING_STOP_PCT
         risk_qty = risk_amount / stop_distance
 
         # Cap single-trade allocation to MAX_POSITION_PCT (25% of total equity).
@@ -169,7 +187,7 @@ class PaperBroker:
             entry_time=candle_ts,
             entry_fee=fee,
             highest_price=market_price,
-            trailing_stop_price=market_price * (1.0 - config.TRAILING_STOP_PCT),
+            trailing_stop_price=initial_stop,
         )
         self.save_state()
 

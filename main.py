@@ -2,10 +2,10 @@
 main.py
 -------
 Entry point for the BTC/USDT paper-trading bot.
-Polls live OHLCV data, evaluates each newly completed 15m candle without
-look-ahead bias, executes paper trades, appends every check & trade to
-`trades_log.csv`, enforces the 5% daily max drawdown kill-switch, and
-renders a live, auto-refreshing visual status card in the terminal.
+Polls live 1h & 4h OHLCV data, evaluates each newly completed 1h candle without
+look-ahead bias, executes paper trades with dynamic ATR trailing stops, logs
+every check & trade to `trades_log.csv`, enforces the 5% daily drawdown
+kill-switch, and renders a live visual status card in the terminal.
 """
 
 import csv
@@ -34,6 +34,11 @@ CSV_HEADERS = [
     "ema_fast",
     "ema_slow",
     "rsi",
+    "atr",
+    "macro_close",
+    "macro_ema",
+    "macro_bullish",
+    "trailing_stop_price",
     "quantity",
     "exec_price",
     "fee",
@@ -77,10 +82,10 @@ def setup_logging() -> None:
 
 
 def parse_timeframe_seconds(timeframe: str) -> int:
-    """Convert ccxt timeframe string (e.g. '15m', '1h') to seconds."""
+    """Convert ccxt timeframe string (e.g. '15m', '1h', '4h') to seconds."""
     match = re.fullmatch(r"(\d+)([mhd])", timeframe.strip().lower())
     if not match:
-        return 900
+        return 3600
     value = int(match.group(1))
     unit = match.group(2)
     multipliers = {"m": 60, "h": 3600, "d": 86400}
@@ -136,11 +141,10 @@ def render_status_box(
 ) -> None:
     """Clear the terminal and render the live structured trading status card."""
     now_utc = datetime.now(timezone.utc)
-    width = 82
+    width = 86
     border = "═" * width
     divider = "─" * width
 
-    # Compute countdown to current 15m candle close
     if next_close_utc is not None:
         secs_left = max(0, int((next_close_utc - now_utc).total_seconds()))
         countdown_str = f"{format_countdown(secs_left)} (Closes {next_close_utc.strftime('%H:%M:%S UTC')})"
@@ -154,40 +158,72 @@ def render_status_box(
 
     # Strategy checklist evaluation
     if signal is not None:
+        # 1. Macro 4h EMA_200 Filter
+        if signal.macro_bullish:
+            macro_spread = signal.macro_close - signal.macro_ema
+            macro_line = (
+                f"{GREEN}[✓]{RESET} Macro Filter:   4h Close (${signal.macro_close:,.2f}) is ABOVE "
+                f"4h EMA_200 (${signal.macro_ema:,.2f}) (+${macro_spread:,.2f})"
+            )
+        else:
+            macro_gap = signal.macro_ema - signal.macro_close
+            macro_line = (
+                f"{RED}[✗]{RESET} Macro Filter:   4h Close (${signal.macro_close:,.2f}) is BELOW "
+                f"4h EMA_200 (${signal.macro_ema:,.2f}) — needs +${macro_gap:,.2f} to flip bullish"
+            )
+
+        # 2. 1h Trend Crossover Check (EMA20 vs EMA100)
         ema_diff = signal.ema_fast - signal.ema_slow
-        trend_ok = signal.ema_fast > signal.ema_slow
-        if trend_ok:
+        if signal.ema_fast > signal.ema_slow:
             trend_line = (
-                f"{GREEN}[✓]{RESET} Trend Check:    EMA20 (${signal.ema_fast:,.2f}) is ABOVE "
-                f"EMA50 (${signal.ema_slow:,.2f}) (+${ema_diff:,.2f} spread)"
+                f"{GREEN}[✓]{RESET} 1h Trend Check: EMA{config.EMA_FAST} (${signal.ema_fast:,.2f}) is ABOVE "
+                f"EMA{config.EMA_SLOW} (${signal.ema_slow:,.2f}) (+${ema_diff:,.2f} spread)"
             )
         else:
             gap_needed = signal.ema_slow - signal.ema_fast
             trend_line = (
-                f"{RED}[✗]{RESET} Trend Check:    EMA20 (${signal.ema_fast:,.2f}) is BELOW "
-                f"EMA50 (${signal.ema_slow:,.2f}) — needs +${gap_needed:,.2f} gap to cross"
+                f"{RED}[✗]{RESET} 1h Trend Check: EMA{config.EMA_FAST} (${signal.ema_fast:,.2f}) is BELOW "
+                f"EMA{config.EMA_SLOW} (${signal.ema_slow:,.2f}) — needs +${gap_needed:,.2f} gap to cross"
             )
 
+        # 3. 1h Momentum Check (RSI14 in 55-75)
         rsi_in_zone = config.RSI_LOWER <= signal.rsi <= config.RSI_UPPER
         if rsi_in_zone:
             momentum_line = (
-                f"{GREEN}[✓]{RESET} Momentum Check: RSI14 is {signal.rsi:.2f} "
+                f"{GREEN}[✓]{RESET} Momentum Check: RSI{config.RSI_PERIOD} is {signal.rsi:.2f} "
                 f"(inside {config.RSI_LOWER:.0f}–{config.RSI_UPPER:.0f} buy zone)"
             )
         elif signal.rsi < config.RSI_LOWER:
             momentum_line = (
-                f"{RED}[✗]{RESET} Momentum Check: RSI14 is {signal.rsi:.2f} "
+                f"{RED}[✗]{RESET} Momentum Check: RSI{config.RSI_PERIOD} is {signal.rsi:.2f} "
                 f"(below {config.RSI_LOWER:.0f}–{config.RSI_UPPER:.0f} buy zone)"
             )
         else:
             momentum_line = (
-                f"{RED}[✗]{RESET} Momentum Check: RSI14 is {signal.rsi:.2f} "
+                f"{RED}[✗]{RESET} Momentum Check: RSI{config.RSI_PERIOD} is {signal.rsi:.2f} "
                 f"(above {config.RSI_UPPER:.0f} overbought limit)"
             )
-    else:
-        trend_line = f"{YELLOW}[ ]{RESET} Trend Check:    Waiting for completed candle data..."
-        momentum_line = f"{YELLOW}[ ]{RESET} Momentum Check: Waiting for completed candle data..."
 
+        # 4. Dynamic ATR Trailing Stop Level
+        atr_dist = config.ATR_MULTIPLIER * signal.atr
+        active_stop = (
+            broker.position.trailing_stop_price
+            if broker.position is not None
+            else (signal.trailing_stop_price or max(0.0, signal.close_price - atr_dist))
+        )
+        stop_label = "Active ATR Stop" if broker.position is not None else "Projected Stop"
+        atr_line = (
+            f"{CYAN}[•]{RESET} Volatility Stop: ATR{config.ATR_PERIOD} = ${signal.atr:,.2f} "
+            f"| {config.ATR_MULTIPLIER:.1f}x ATR = ${atr_dist:,.2f} "
+            f"| {stop_label}: ${active_stop:,.2f}"
+        )
+    else:
+        macro_line = f"{YELLOW}[ ]{RESET} Macro Filter:   Waiting for 4h candle data..."
+        trend_line = f"{YELLOW}[ ]{RESET} 1h Trend Check: Waiting for 1h candle data..."
+        momentum_line = f"{YELLOW}[ ]{RESET} Momentum Check: Waiting for 1h candle data..."
+        atr_line = f"{YELLOW}[ ]{RESET} Volatility Stop: Waiting for ATR data..."
+
+    # 5. Safety Check (5% Daily Max Drawdown)
     safety_ok = (not broker.kill_switch_triggered) and (
         drawdown_pct < config.DAILY_MAX_DRAWDOWN * 100.0
     )
@@ -202,14 +238,13 @@ def render_status_box(
             f"(>= {config.DAILY_MAX_DRAWDOWN * 100:.1f}% — KILL-SWITCH ACTIVE)"
         )
 
-    # Position formatting
     if broker.position is not None:
         pos_str = (
             f"{broker.position.quantity:.6f} BTC @ ${broker.position.entry_price:,.2f} "
-            f"(Trailing Stop: ${broker.position.trailing_stop_price:,.2f})"
+            f"(ATR Stop: ${broker.position.trailing_stop_price:,.2f})"
         )
     else:
-        pos_str = "None (Flat — 100% in USDT)"
+        pos_str = f"None (Flat — 100% in {config.ACCOUNT_CURRENCY})"
 
     ks_badge = (
         f"{RED}TRIGGERED (HALTED){RESET}"
@@ -225,14 +260,14 @@ def render_status_box(
 
     lines = [
         f"{CYAN}╔{border}╗{RESET}",
-        f"{CYAN}║{RESET} {BOLD}Crypto Spot Market ({config.EXCHANGE_ID.capitalize()}) | Asset: Bitcoin ({config.SYMBOL}) | Timeframe: {config.TIMEFRAME}{RESET}",
-        f"{CYAN}║{RESET} {DIM}Updated: {now_utc.strftime('%Y-%m-%d %H:%M:%S UTC')} | Max Position Cap: {int(config.MAX_POSITION_PCT * 100)}% Equity{RESET}",
+        f"{CYAN}║{RESET} {BOLD}Crypto Spot Market ({config.EXCHANGE_ID.capitalize()}) | Asset: Bitcoin ({config.SYMBOL}) | Timeframe: {config.TIMEFRAME} (Macro: {config.MACRO_TIMEFRAME}){RESET}",
+        f"{CYAN}║{RESET} {DIM}Updated: {now_utc.strftime('%Y-%m-%d %H:%M:%S UTC')} | Max Position Cap: {int(config.MAX_POSITION_PCT * 100)}% Equity | Dynamic {config.ATR_MULTIPLIER:.1f}x ATR Stop{RESET}",
         f"{CYAN}╠{border}╣{RESET}",
         f"{CYAN}║{RESET} {BOLD}LIVE COUNTDOWN{RESET}",
-        f"{CYAN}║{RESET}   Next 15m Candle Close & Evaluation : {BOLD}{YELLOW}{countdown_str}{RESET}",
+        f"{CYAN}║{RESET}   Next {config.TIMEFRAME} Candle Close & Evaluation : {BOLD}{YELLOW}{countdown_str}{RESET}",
         (
             f"{CYAN}║{RESET}   Live Forming Price : ${mark_price:,.2f} {config.ACCOUNT_CURRENCY}"
-            + (f"  |  Last Closed Candle : ${signal.close_price:,.2f}" if signal else "")
+            + (f"  |  Last Closed {config.TIMEFRAME} Candle : ${signal.close_price:,.2f}" if signal else "")
         ),
         f"{CYAN}╟{divider}╢{RESET}",
         f"{CYAN}║{RESET} {BOLD}ACCOUNT SUMMARY ({config.ACCOUNT_CURRENCY}){RESET}",
@@ -244,8 +279,10 @@ def render_status_box(
         f"{CYAN}╟{divider}╢{RESET}",
         f"{CYAN}║{RESET} {BOLD}STRATEGY CHECKLIST — Decision: {action_color}{last_action}{RESET}",
         f"{CYAN}║{RESET}   {DIM}Why: {last_reason}{RESET}",
+        f"{CYAN}║{RESET}   {macro_line}",
         f"{CYAN}║{RESET}   {trend_line}",
         f"{CYAN}║{RESET}   {momentum_line}",
+        f"{CYAN}║{RESET}   {atr_line}",
         f"{CYAN}║{RESET}   {safety_line}",
         f"{CYAN}╟{divider}╢{RESET}",
         f"{CYAN}║{RESET} {BOLD}RECENT TRADE HISTORY (Last 5 Executed BUY / SELL Trades){RESET}",
@@ -274,7 +311,6 @@ def render_status_box(
     lines.append(f"{CYAN}╚{border}╝{RESET}")
     lines.append(f"{DIM}Press Ctrl+C to save state and stop cleanly.{RESET}")
 
-    # Clear terminal & move cursor to top-left cleanly
     sys.stdout.write("\033[2J\033[H" + "\n".join(lines) + "\n")
     sys.stdout.flush()
 
@@ -283,7 +319,7 @@ def run_bot() -> None:
     enable_ansi_on_windows()
     setup_logging()
     logger = logging.getLogger("main")
-    logger.info("Starting BTC/USDT Paper-Trading Bot")
+    logger.info("Starting BTC/USDT Paper-Trading Bot (1h + 4h EMA_200 + Dynamic ATR)")
 
     exchange = create_exchange(config.EXCHANGE_ID)
     broker = PaperBroker(state_file=config.STATE_FILE)
@@ -320,6 +356,12 @@ def run_bot() -> None:
                         timeframe=config.TIMEFRAME,
                         limit=config.CANDLE_LIMIT,
                     )
+                    macro_df = fetch_ohlcv_with_retry(
+                        exchange=exchange,
+                        symbol=config.SYMBOL,
+                        timeframe=config.MACRO_TIMEFRAME,
+                        limit=config.MACRO_CANDLE_LIMIT,
+                    )
                     cached_df = df
                     last_fetch_monotonic = time.monotonic()
                     status_note = ""
@@ -329,21 +371,29 @@ def run_bot() -> None:
 
                     latest_closed_ts = df.index[-2].isoformat()
 
-                    # Evaluate strategy whenever a new 15m candle finishes (or on first boot)
+                    # Evaluate strategy whenever a new 1h candle finishes (or on first boot)
                     if latest_closed_ts != broker.last_processed_candle_ts or last_signal is None:
                         highest_since_entry = (
                             broker.position.highest_price if broker.position is not None else None
                         )
+                        current_stop = (
+                            broker.position.trailing_stop_price if broker.position is not None else None
+                        )
                         signal = evaluate_strategy(
                             raw_df=df,
+                            raw_macro_df=macro_df,
                             in_position=broker.has_open_position(),
                             highest_price_since_entry=highest_since_entry,
+                            current_trailing_stop=current_stop,
                         )
                         last_signal = signal
 
                         if latest_closed_ts != broker.last_processed_candle_ts:
                             if broker.has_open_position() and signal.updated_highest_price is not None:
-                                broker.update_trailing_peak(signal.updated_highest_price)
+                                broker.update_trailing_stop(
+                                    signal.updated_highest_price,
+                                    signal.trailing_stop_price,
+                                )
 
                             mark_price = signal.close_price
                             kill_switch_hit = broker.check_kill_switch(mark_price)
@@ -368,7 +418,11 @@ def run_bot() -> None:
                                     )
                             else:
                                 if signal.action == "BUY" and not broker.has_open_position():
-                                    fill_info = broker.buy(mark_price, latest_closed_ts)
+                                    fill_info = broker.buy(
+                                        mark_price,
+                                        latest_closed_ts,
+                                        atr_value=signal.atr,
+                                    )
                                     if fill_info is None:
                                         action_logged = "HOLD"
                                         reason_logged = "BUY skipped by broker risk/cash check"
@@ -385,12 +439,14 @@ def run_bot() -> None:
                             last_reason = reason_logged
 
                             logger.info(
-                                "Candle %s | Close: %.2f | EMA20: %.2f | EMA50: %.2f | RSI14: %.2f | Action: %s (%s)",
+                                "Candle %s | Close: %.2f | EMA20: %.2f | EMA100: %.2f | RSI14: %.2f | ATR14: %.2f | 4hBull: %s | Action: %s (%s)",
                                 latest_closed_ts,
                                 mark_price,
                                 signal.ema_fast,
                                 signal.ema_slow,
                                 signal.rsi,
+                                signal.atr,
+                                signal.macro_bullish,
                                 action_logged,
                                 reason_logged,
                             )
@@ -405,6 +461,11 @@ def run_bot() -> None:
                                 "ema_fast": f"{signal.ema_fast:.2f}",
                                 "ema_slow": f"{signal.ema_slow:.2f}",
                                 "rsi": f"{signal.rsi:.2f}",
+                                "atr": f"{signal.atr:.2f}",
+                                "macro_close": f"{signal.macro_close:.2f}",
+                                "macro_ema": f"{signal.macro_ema:.2f}",
+                                "macro_bullish": signal.macro_bullish,
+                                "trailing_stop_price": f"{signal.trailing_stop_price:.2f}" if signal.trailing_stop_price else "0.0",
                                 "quantity": f"{fill_info['quantity']:.8f}" if fill_info else "0.0",
                                 "exec_price": f"{fill_info['exec_price']:.2f}" if fill_info else "0.0",
                                 "fee": f"{fill_info['fee']:.4f}" if fill_info else "0.0",

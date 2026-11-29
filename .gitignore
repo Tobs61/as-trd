@@ -2,6 +2,7 @@ state.json
 state.json.tmp
 trades_log.csv
 bot.log
+data_cache/
 .venv/
 __pycache__/
 node_modules/
